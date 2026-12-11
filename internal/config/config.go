@@ -171,6 +171,10 @@ type Profile struct {
 	Command  string            `json:"command"`
 	Args     []string          `json:"args"`
 	Env      map[string]string `json:"env"`
+	// ProtocolVersion is the MCP protocol version to request when connecting, such as "2025-11-25".
+	// Empty requests the latest one, which first tries server/discover and falls back to initialize.
+	// Set an older version for upstreams that reject that fallback.
+	ProtocolVersion string `json:"protocolVersion"`
 }
 
 // Duration is a time.Duration encoded as a Go duration string such as "30s".

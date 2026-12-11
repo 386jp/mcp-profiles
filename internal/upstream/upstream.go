@@ -2,6 +2,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/386jp/mcp-profiles/internal/config"
@@ -97,7 +99,17 @@ type Options struct {
 	ReportMismatch bool
 	// Disabled keeps the upstream disabled for good: it is never connected.
 	Disabled bool
+	// RetryInitialInterval and RetryMaxInterval bound the exponential backoff between attempts
+	// to connect again after a reconnect failed or an HTTP session was lost. They default to
+	// 1s and 1m.
+	RetryInitialInterval time.Duration
+	RetryMaxInterval     time.Duration
 }
+
+const (
+	defaultRetryInitialInterval = time.Second
+	defaultRetryMaxInterval     = time.Minute
+)
 
 // reasonDisabledInConfig is the reason reported for a profile disabled in the configuration.
 const reasonDisabledInConfig = "disabled in config"
@@ -125,6 +137,10 @@ type Upstream struct {
 	inflight       int  // running calls on the current session
 	releasePending bool // disconnect once inflight drops to zero
 	idleTimer      *time.Timer
+
+	// Retry bookkeeping, while the status is reconnecting after a failure.
+	retryStop chan struct{} // closed to stop the retry loop; nil when no loop runs
+	retryNow  chan struct{} // wakes the retry loop up for an immediate attempt
 }
 
 // New returns an Upstream that is not connected yet.
@@ -134,12 +150,13 @@ func New(name string, profile config.Profile, opts Options) *Upstream {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	u := &Upstream{
-		name:    name,
-		profile: profile,
-		opts:    opts,
-		logger:  logger.With("profile", name),
-		status:  StatusDisabled,
-		reason:  "not connected",
+		name:     name,
+		profile:  profile,
+		opts:     opts,
+		logger:   logger.With("profile", name),
+		status:   StatusDisabled,
+		reason:   "not connected",
+		retryNow: make(chan struct{}, 1),
 	}
 	switch {
 	case opts.Disabled:
@@ -210,6 +227,7 @@ func (u *Upstream) Reconnect(ctx context.Context) State {
 	u.session = nil
 	u.gen++
 	u.status, u.reason = StatusReconnecting, ""
+	u.stopRetryLocked()
 	u.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -217,7 +235,8 @@ func (u *Upstream) Reconnect(ctx context.Context) State {
 
 	session, tools, err := u.dial(ctx)
 	if err != nil {
-		u.disable(fmt.Sprintf("reconnect failed: %v", err))
+		// Keep trying in the background instead of giving up on the profile.
+		u.startRetry(fmt.Sprintf("reconnect failed: %v", err))
 		return u.State()
 	}
 	if err := u.checkTools(tools); err != nil {
@@ -250,7 +269,71 @@ func (u *Upstream) CallTool(ctx context.Context, params *mcp.CallToolParams) (*m
 		ctx, cancel = context.WithTimeout(ctx, u.opts.CallTimeout)
 		defer cancel()
 	}
-	return session.CallTool(ctx, params)
+	res, err := session.CallTool(ctx, params)
+	if err == nil || !u.sessionLost(err) {
+		return res, err
+	}
+	u.logger.Warn("upstream session lost", "error", err)
+	u.recoverSession(ctx, gen)
+	// Only a missing session guarantees that the upstream did not run the call, so only then
+	// it is safe to send it again. Any other failure is returned to the client.
+	if !errors.Is(err, mcp.ErrSessionMissing) {
+		return nil, err
+	}
+	session2, gen2, err2 := u.acquire(ctx)
+	if err2 != nil {
+		return nil, err
+	}
+	defer u.done(gen2)
+	return session2.CallTool(ctx, params)
+}
+
+// sessionLost reports whether err means that the HTTP session of this upstream is gone, so that
+// a new session is needed. A stdio process that exits is handled by watch instead.
+func (u *Upstream) sessionLost(err error) bool {
+	if u.profile.Type == config.TypeStdio {
+		return false
+	}
+	return errors.Is(err, mcp.ErrSessionMissing) || errors.Is(err, mcp.ErrConnectionClosed)
+}
+
+// recoverSession replaces the lost session gen with a new one. In lazy mode the upstream goes idle,
+// and the next call connects. Otherwise it connects now, and retries in the background if that fails.
+// Concurrent callers that lost the same session recover it only once.
+func (u *Upstream) recoverSession(ctx context.Context, gen uint64) {
+	u.reconnectMu.Lock()
+	defer u.reconnectMu.Unlock()
+
+	u.mu.Lock()
+	if u.gen != gen || u.status != StatusActive {
+		u.mu.Unlock() // someone else replaced the session already
+		return
+	}
+	old := u.session
+	if u.opts.Lazy {
+		u.goIdleLocked()
+		u.mu.Unlock()
+		_ = old.Close()
+		return
+	}
+	u.session = nil
+	u.gen++
+	u.status, u.reason = StatusReconnecting, "upstream session lost"
+	u.mu.Unlock()
+	_ = old.Close()
+
+	session, tools, err := u.dial(ctx)
+	if err != nil {
+		u.startRetry(fmt.Sprintf("reconnect after a lost session failed: %v", err))
+		return
+	}
+	if err := u.checkTools(tools); err != nil {
+		_ = session.Close()
+		u.disable(err.Error())
+		return
+	}
+	u.activate(session)
+	u.logger.Info("reconnected after a lost session")
 }
 
 // acquire returns the session for a call and counts the call as in flight on that session.
@@ -265,7 +348,15 @@ func (u *Upstream) acquire(ctx context.Context) (*mcp.ClientSession, uint64, err
 			return session, gen, nil
 		}
 		state := u.stateLocked()
+		retrying := u.retryStop != nil
 		u.mu.Unlock()
+		if retrying {
+			// Try again now rather than at the next backoff interval.
+			select {
+			case u.retryNow <- struct{}{}:
+			default:
+			}
+		}
 		if state.Status != StatusIdle {
 			return nil, 0, &UnavailableError{State: state}
 		}
@@ -391,6 +482,7 @@ func (u *Upstream) Close() error {
 	u.gen++
 	u.status, u.reason = StatusDisabled, "closed"
 	u.stopIdleTimerLocked()
+	u.stopRetryLocked()
 	u.mu.Unlock()
 	if session == nil {
 		return nil
@@ -421,7 +513,11 @@ func (u *Upstream) dial(ctx context.Context) (*mcp.ClientSession, []*mcp.Tool, e
 		// Pass input-required results through to the client instead of handling them here.
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
-	session, err := client.Connect(ctx, u.transport(), nil)
+	var sessionOpts *mcp.ClientSessionOptions
+	if u.profile.ProtocolVersion != "" {
+		sessionOpts = &mcp.ClientSessionOptions{ProtocolVersion: u.profile.ProtocolVersion}
+	}
+	session, err := client.Connect(ctx, u.transport(), sessionOpts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect: %w", err)
 	}
@@ -564,6 +660,93 @@ func (u *Upstream) disable(reason string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.status, u.reason = StatusDisabled, reason
+	u.stopRetryLocked()
+}
+
+// startRetry keeps the profile reconnecting and tries to connect again with exponential backoff,
+// until it succeeds, the tools no longer match (which disables it), Reconnect is called, or it is closed.
+// The caller holds reconnectMu.
+func (u *Upstream) startRetry(reason string) {
+	u.mu.Lock()
+	u.stopRetryLocked()
+	stop := make(chan struct{})
+	u.retryStop = stop
+	u.session = nil
+	u.status, u.reason = StatusReconnecting, reason
+	u.mu.Unlock()
+	u.logger.Warn("connecting failed; retrying with backoff", "reason", reason)
+	go u.retryLoop(stop, reason)
+}
+
+func (u *Upstream) stopRetryLocked() {
+	if u.retryStop != nil {
+		close(u.retryStop)
+		u.retryStop = nil
+	}
+}
+
+func (u *Upstream) retryLoop(stop chan struct{}, reason string) {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = cmp.Or(u.opts.RetryInitialInterval, defaultRetryInitialInterval)
+	b.MaxInterval = cmp.Or(u.opts.RetryMaxInterval, defaultRetryMaxInterval)
+	for attempt := 1; ; attempt++ {
+		wait := b.NextBackOff()
+		u.mu.Lock()
+		if u.retryStop != stop {
+			u.mu.Unlock()
+			return
+		}
+		u.reason = fmt.Sprintf("%s (retry %d in %s)", reason, attempt, wait.Round(time.Second))
+		u.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-stop:
+			timer.Stop()
+			return
+		case <-u.retryNow:
+			timer.Stop()
+		case <-timer.C:
+		}
+
+		if done := u.retryOnce(stop, &reason); done {
+			return
+		}
+	}
+}
+
+// retryOnce makes one attempt and reports whether the loop is over.
+func (u *Upstream) retryOnce(stop chan struct{}, reason *string) bool {
+	u.reconnectMu.Lock()
+	defer u.reconnectMu.Unlock()
+	u.mu.Lock()
+	current := u.retryStop == stop
+	u.mu.Unlock()
+	if !current {
+		return true
+	}
+
+	ctx := context.Background()
+	session, tools, err := u.dial(ctx)
+	if err != nil {
+		*reason = fmt.Sprintf("reconnect failed: %v", err)
+		u.logger.Debug("retry failed", "error", err)
+		return false
+	}
+	if err := u.checkTools(tools); err != nil {
+		_ = session.Close()
+		u.disable(err.Error())
+		u.logger.Error("disabled profile", "reason", err.Error())
+		return true
+	}
+	u.mu.Lock()
+	if u.retryStop == stop {
+		u.retryStop = nil
+	}
+	u.mu.Unlock()
+	u.activate(session)
+	u.logger.Info("reconnected")
+	return true
 }
 
 // disableIfCurrent disables the profile only if gen is still the current session.
