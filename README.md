@@ -136,6 +136,7 @@ Each entry has the same shape as an `.mcp.json` server entry.
 | `hidden` | all | Hide the profile from clients: it is left out of the `profile` argument and the profile listing, and calls to it fail as an unknown profile. Use it for a `baseProfile` that only provides the tool definitions; it is disconnected once they are read |
 | `disabled` | all | Never connect the profile. It stays in the profile listing as `disabled` with the reason `disabled in config`, but is left out of the `profile` argument, and calls and reconnects fail. With `hidden` too, clients do not see it at all |
 | `url` / `headers` | `http` | Endpoint, and headers added to every request |
+| `protocolVersion` | all | MCP protocol version to request, such as `2025-11-25`. Empty (the default) requests the latest one, which tries `server/discover` first and falls back to `initialize`. Set an older version for upstreams that reject that fallback, such as some stdio-to-HTTP bridges |
 | `command` / `args` / `env` | `stdio` | Command to start. `env` is added to the proxy's environment |
 
 `${VAR}` and `${VAR:-default}` in `url`, `headers`, `command`, `args` and `env` are expanded from environment variables. An unset variable without a default is an error.
@@ -164,7 +165,7 @@ By default, every upstream is connected at startup and stays connected. With man
 - A profile is connected on its first call, and its tools are checked against the base profile's then. With `schemaMismatch: "fail"`, a mismatch disables the profile instead of failing the startup.
 - Only the `maxConnected` most recently used profiles stay connected (default `1`). When another profile is called, the least recently used connected one is disconnected once its running calls finish.
 - With `idleTimeout`, the connected profile is also disconnected after that long without calls. Defaults to `0s` (never).
-- Disconnected profiles show up as `idle`. Profiles disabled by a failure still need the reconnect tool.
+- Disconnected profiles show up as `idle`. An `http` upstream whose session is lost goes `idle` too, and the next call connects again. Profiles disabled by a tool mismatch still need the reconnect tool.
 
 `"lazy": true` is the same as `"lazy": {}`: `maxConnected` defaults to `1` and `keepBase` to `false`.
 
@@ -199,7 +200,9 @@ Tools that only a non-base profile has are not exposed, so they never count as a
 
 - When the process of a stdio upstream exits, its profile becomes `disabled`.
 - When an upstream notifies that its tool list changed and the tool names or an `inputSchema` differ from startup, its profile becomes `disabled` too, unless `schemaMismatch` is `"warn"` or `"silent"`.
-- Calls to a `disabled` profile return an error. Profiles never recover on their own; use the reconnect tool or restart the proxy.
+- Calls to a `disabled` profile return an error. A profile disabled by a tool mismatch does not recover on its own; use the reconnect tool or restart the proxy.
+- When an `http` upstream loses its session (for example, it restarted and answers `404` for the old session), the proxy connects again. A call that failed because the session was missing is sent once more, since the upstream did not run it; a call that failed for any other reason is not, and returns its error.
+- When connecting again fails, from the reconnect tool or after a lost session, the profile stays `reconnecting` and is retried with exponential backoff (1s, growing up to 1m), until it connects or its tools no longer match. A call to it meanwhile fails at once, and makes the next attempt happen now.
 - A failed request to a streamable HTTP upstream does not disable its profile.
 
 ## How it works
