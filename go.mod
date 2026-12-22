@@ -2,7 +2,7 @@ module github.com/386jp/mcp-profiles
 
 go 1.27.1
 
-require github.com/modelcontextprotocol/go-sdk v1.8.0
+require github.com/modelcontextprotocol/go-sdk v1.9.1
 
 require (
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
