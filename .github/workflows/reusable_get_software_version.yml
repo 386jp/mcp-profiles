@@ -31,7 +31,7 @@ jobs:
     outputs:
       VERSION: ${{ steps.version-info.outputs.resolved_version }}
     steps:
-      - uses: release-drafter/release-drafter@6a93d829887aa2e0748befe2e808c66c0ec6e4c7 # v6.4.0
+      - uses: release-drafter/release-drafter@a8c0645c9a394340fc4c35b945a4c5d227fd82da # v8.1.0
         id: version-info
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
